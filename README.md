@@ -7,6 +7,7 @@ Personal Cursor Agent Skills shared across projects.
 | Skill | Description |
 |-------|-------------|
 | [layered-archify](layered-archify/SKILL.md) | Layered architecture diagrams with Archify (HTML + Draw.io export) |
+| [drawio-flowchart](drawio-flowchart/SKILL.md) | Top-down flowcharts via draw.io XML (semantic colors, legend, orthogonal edges) |
 
 ## Install
 
