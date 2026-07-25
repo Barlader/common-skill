@@ -8,6 +8,7 @@ Personal Cursor Agent Skills shared across projects.
 |-------|-------------|
 | [layered-archify](layered-archify/SKILL.md) | Layered architecture diagrams with Archify (HTML + Draw.io export) |
 | [drawio-flowchart](drawio-flowchart/SKILL.md) | Top-down flowcharts via draw.io XML (semantic colors, legend, orthogonal edges) |
+| [statemachine-drawio](statemachine-drawio/SKILL.md) | UML state machines in draw.io (YAML single source, absolute waypoints, lane crossing validation) |
 
 ## Install
 
