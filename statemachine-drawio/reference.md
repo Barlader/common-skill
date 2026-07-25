@@ -225,7 +225,9 @@ A project apply script should:
 - No bare fractional y waypoints (e.g. `y="0.5"`)
 - Composite has `recursiveResize=0`
 - **No edge path crosses an unrelated state box** (lane/box collision → adjust
-  `error_bus_x` / `loop_lane_offset_x` / `return_bus_x` / `lane_offset`)
+  `error_bus_x` / `loop_lane_offset_x` / `return_bus_x` / `lane_offset`).
+  Composite boxes are skipped for edges with an endpoint inside them; sibling
+  branches must route fails via `down_bus` + `lane_y` under the branch row.
 
 ## State cell structure (entry/do/exit)
 

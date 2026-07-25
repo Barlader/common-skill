@@ -1,4 +1,9 @@
-"""Validate FSM diagram edges are sticky (no free-floating waypoints)."""
+"""Validate FSM diagram edges are sticky and lanes don't cross state boxes.
+
+用法：
+    python validate_sticky_edges.py [drawio_file] [diagram_id]
+    默认：firmware-upgrade-flow.drawio / pc-tools-fsm
+"""
 from __future__ import annotations
 
 import re
@@ -6,22 +11,21 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-DRAWIO = Path(__file__).resolve().parent / "firmware-upgrade-flow.drawio"
-DIAGRAM_ID = "pc-tools-fsm"
+ROOT = Path(__file__).resolve().parent
 
 REQUIRED_EDGE_TOKENS = ("exitPerimeter=1", "entryPerimeter=1", "edgeStyle=orthogonalEdgeStyle")
 REQUIRED_STATE_TOKENS = ("connectable=1", "perimeter=rectanglePerimeter", "outlineConnect=1")
 REQUIRED_COMPOSITE_TOKENS = ("recursiveResize=0", "connectable=1", "perimeter=rectanglePerimeter")
 
 
-def parse_diagram_root(text: str) -> ET.Element:
+def parse_diagram_root(text: str, diagram_id: str) -> ET.Element:
     root = ET.fromstring(text)
     for diagram in root.iter("diagram"):
-        if diagram.get("id") == DIAGRAM_ID:
+        if diagram.get("id") == diagram_id:
             model = diagram.find("mxGraphModel/root")
             if model is not None:
                 return model
-    raise SystemExit(f"Diagram {DIAGRAM_ID} not found")
+    raise SystemExit(f"Diagram {diagram_id} not found")
 
 
 def check_fractional_absolute_point(x: str, y: str) -> bool:
@@ -67,19 +71,21 @@ def segment_hits_rect(p1: tuple[float, float], p2: tuple[float, float],
     return False
 
 
-def validate() -> int:
-    text = DRAWIO.read_text(encoding="utf-8")
-    root = parse_diagram_root(text)
+def validate(drawio: Path, diagram_id: str) -> int:
+    text = drawio.read_text(encoding="utf-8")
+    root = parse_diagram_root(text, diagram_id)
     errors: list[str] = []
 
     # Vertex layout in absolute coords (accumulate parent offsets)
     layout: dict[str, dict[str, float]] = {}
     parent_of: dict[str, str] = {}
+    styles: dict[str, str] = {}
     for cell in root.iter("mxCell"):
         if cell.get("vertex") != "1" or not cell.get("id"):
             continue
         cid = cell.get("id")
         parent_of[cid] = cell.get("parent", "1")
+        styles[cid] = cell.get("style", "")
         geom = cell.find("mxGeometry")
         if geom is not None:
             layout[cid] = {
@@ -98,18 +104,35 @@ def validate() -> int:
         geom["abs_x"], geom["abs_y"] = ax, ay
 
     obstacle_ids = [
-        cid for cid, cell in
-        ((c.get("id"), c) for c in root.iter("mxCell"))
-        if cid in layout and cell.get("vertex") == "1"
-        and "perimeter=rectanglePerimeter" in cell.get("style", "")
+        cid for cid in layout
+        if "perimeter=rectanglePerimeter" in styles.get(cid, "")
     ]
+
+    def is_descendant(nid: str, ancestor: str) -> bool:
+        pid = parent_of.get(nid, "1")
+        while pid not in ("0", "1"):
+            if pid == ancestor:
+                return True
+            pid = parent_of.get(pid, "1")
+        return False
+
+    def skip_obstacle(obs_id: str, src_id: str, tgt_id: str) -> bool:
+        if obs_id in (src_id, tgt_id):
+            return True
+        # 复合态：端点在其内部（或即其自身）的边必然穿越边界，不算冲突；
+        # 内部正确性由内层 State 障碍检查保证
+        if "container=1" in styles.get(obs_id, ""):
+            if is_descendant(src_id, obs_id) or is_descendant(tgt_id, obs_id):
+                return True
+        return False
 
     for cell in root.iter("mxCell"):
         cid = cell.get("id", "")
         style = cell.get("style", "")
 
         if cell.get("vertex") == "1":
-            if cid.startswith("fsm_") and "autosize=1" in style and "border-radius:12px" in cell.get("value", ""):
+            # State 格子（HTML 表格式样 + autosize）
+            if "autosize=1" in style and "border-radius:12px" in cell.get("value", ""):
                 for token in REQUIRED_STATE_TOKENS:
                     if token not in style:
                         errors.append(f"State {cid} missing {token}")
@@ -117,19 +140,19 @@ def validate() -> int:
                 if geom is not None and geom.get("height") == "0":
                     errors.append(f"State {cid} has height=0")
 
-            if cid == "fsm_upgrading":
+            # 复合态
+            if "container=1" in style:
                 for token in REQUIRED_COMPOSITE_TOKENS:
                     if token not in style:
-                        errors.append(f"Composite missing {token}")
+                        errors.append(f"Composite {cid} missing {token}")
 
-            if cid in ("fsm_root_init", "fsm_upg_init", "fsm_choice_verify", "fsm_success_outer"):
+            # 伪节点（initial / choice / final 外圈）：可连接 + 四边锚点
+            if ("ellipsePerimeter" in style or "rhombusPerimeter" in style) \
+                    and "connectable=0" not in style:
                 if "connectable=1" not in style:
                     errors.append(f"Node {cid} missing connectable=1")
                 if "outlineConnect=1" not in style:
                     errors.append(f"Node {cid} missing outlineConnect=1")
-
-            if cid == "fsm_success_inner" and cell.get("parent") != "fsm_success_outer":
-                errors.append("fsm_success_inner must be child of fsm_success_outer")
 
         if cell.get("edge") == "1" and re.match(r"^fsm_e(_|\d)", cid):
             for token in REQUIRED_EDGE_TOKENS:
@@ -179,7 +202,7 @@ def validate() -> int:
                             pass
                 pts.append(anchor_abs(layout[tgt_id], *entry_a))
                 for obs_id in obstacle_ids:
-                    if obs_id in (src_id, tgt_id):
+                    if skip_obstacle(obs_id, src_id, tgt_id):
                         continue
                     rect = layout[obs_id]
                     for i in range(len(pts) - 1):
@@ -189,10 +212,6 @@ def validate() -> int:
                                 f"(lane collides with box; adjust lane constants)"
                             )
                             break
-
-        if cid == "fsm_error_bus":
-            if cell.get("parent") != "fsm_upgrading":
-                errors.append("fsm_error_bus must be parent fsm_upgrading (move with composite)")
 
     if errors:
         print("STICKY VALIDATION FAILED:")
@@ -206,4 +225,6 @@ def validate() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(validate())
+    drawio = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "firmware-upgrade-flow.drawio"
+    diagram = sys.argv[2] if len(sys.argv) > 2 else "pc-tools-fsm"
+    sys.exit(validate(drawio, diagram))

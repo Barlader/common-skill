@@ -1,4 +1,10 @@
-"""Rebuild PC Tools FSM edges in draw.io from fsm_edges.yaml (single source of truth)."""
+"""Rebuild FSM edges in draw.io from a YAML spec (single source of truth).
+
+通用版：所有项目特定信息来自 YAML（meta + nodes + edges），支持命令行指定 YAML：
+
+    python apply_fsm_edges.py                          # 默认 fsm_edges.yaml
+    python apply_fsm_edges.py complex_fsm_edges.yaml   # 另一台状态机
+"""
 from __future__ import annotations
 
 import re
@@ -13,9 +19,6 @@ except ImportError:
     yaml = None
 
 ROOT = Path(__file__).resolve().parent
-YAML_PATH = ROOT / "fsm_edges.yaml"
-DRAWIO_PATH = ROOT / "firmware-upgrade-flow.drawio"
-DIAGRAM_ID = "pc-tools-fsm"
 
 STICKY_SUFFIX: dict[str, str] = {
     "initial": "connectable=1;perimeter=ellipsePerimeter;outlineConnect=1;",
@@ -23,27 +26,21 @@ STICKY_SUFFIX: dict[str, str] = {
     "final": "connectable=1;perimeter=ellipsePerimeter;outlineConnect=1;",
 }
 
-INITIAL_IDS = {"fsm_root_init", "fsm_upg_init"}
-CHOICE_IDS = {"fsm_choice_verify"}
-FINAL_OUTER_IDS = {"fsm_success_outer"}
-FAIL_SOURCE_IDS = {
-    "fsm_connect",
-    "fsm_load",
-    "fsm_send_ui_touch",
-    "fsm_wait_flash",
-    "fsm_send_wifi",
-    "fsm_wait_wifi",
-    "fsm_wait_touch",
-    "fsm_wait_ui",
-    "fsm_choice_verify",
-}
 
-
-def load_spec() -> dict:
+def load_spec(yaml_path: Path) -> dict:
     if yaml is None:
         raise SystemExit("PyYAML required: pip install pyyaml")
-    with YAML_PATH.open(encoding="utf-8") as f:
+    with yaml_path.open(encoding="utf-8") as f:
         return yaml.safe_load(f)
+
+
+def id_sets(spec: dict) -> dict[str, list[str]]:
+    sets: dict[str, list[str]] = {"initial": [], "choice": [], "final": [], "state": []}
+    for node in spec.get("nodes", []):
+        kind = node.get("kind")
+        if kind in sets:
+            sets[kind].append(node["id"])
+    return sets
 
 
 def parse_diagram_root(text: str, diagram_id: str) -> ET.Element:
@@ -120,82 +117,30 @@ def patch_cell_style(text: str, cell_id: str, suffix: str) -> str:
     return re.sub(pattern, repl, text, count=1)
 
 
-def patch_state_hulls(text: str) -> str:
+def patch_fsm_vertices(text: str, ids: dict[str, list[str]]) -> str:
     old = "rounded=0;whiteSpace=wrap;html=1;fillColor=none;strokeColor=none;"
     new = (
         "rounded=1;arcSize=12;whiteSpace=wrap;html=1;"
         "fillColor=#ffffff;fillOpacity=0;strokeColor=#000000;strokeOpacity=0;strokeWidth=1;"
     )
     text = text.replace(old, new)
-    for cell_id in (
-        "fsm_idle", "fsm_connect", "fsm_load", "fsm_send_ui_touch", "fsm_wait_flash",
-        "fsm_send_wifi", "fsm_wait_wifi", "fsm_wait_touch", "fsm_wait_ui", "fsm_verify",
-        "fsm_error", "cmp_state_tpl", "cmp_state_ex", "cmp_state_simple", "cmp_comp_state",
-    ):
+    for cell_id in ids["state"]:
         text = patch_cell_style(text, cell_id, "resizeWidth=0;")
-    return text
-
-
-def patch_fsm_vertices(text: str) -> str:
-    text = patch_state_hulls(text)
-    for cid in INITIAL_IDS:
+    for cid in ids["initial"]:
         text = patch_cell_style(text, cid, STICKY_SUFFIX["initial"])
-    for cid in CHOICE_IDS:
+    for cid in ids["choice"]:
         text = patch_cell_style(text, cid, STICKY_SUFFIX["choice"])
-    for cid in FINAL_OUTER_IDS:
+    for cid in ids["final"]:
         text = patch_cell_style(text, cid, STICKY_SUFFIX["final"])
-    text = patch_cell_style(text, "fsm_success_inner", "connectable=0;")
+        text = patch_cell_style(text, f"{cid}_inner", "connectable=0;")
     return text
 
 
-def fix_final_state_group(text: str) -> str:
-    if 'parent="fsm_success_outer"' in text and 'id="fsm_success_inner"' in text:
-        inner_block = re.search(r'id="fsm_success_inner"[^>]*parent="fsm_success_outer"', text)
-        if inner_block:
-            geom_m = re.search(
-                r'id="fsm_success_inner"[\s\S]*?<mxGeometry x="(\d+)" y="(\d+)" width="(\d+)" height="(\d+)"',
-                text,
-            )
-            if geom_m and int(geom_m.group(1)) < 100 and int(geom_m.group(2)) < 100:
-                return text
-    outer_m = re.search(
-        r'<mxCell id="fsm_success_outer"[^>]*vertex="1" parent="1">\s*'
-        r'<mxGeometry x="(\d+)" y="(\d+)" width="(\d+)" height="(\d+)" as="geometry"/>',
-        text,
-    )
-    inner_m = re.search(
-        r'<mxCell id="fsm_success_inner"[^>]*vertex="1" parent="1">\s*'
-        r'<mxGeometry x="(\d+)" y="(\d+)" width="(\d+)" height="(\d+)" as="geometry"/>',
-        text,
-    )
-    if not outer_m or not inner_m:
-        return text
-    ox, oy = int(outer_m.group(1)), int(outer_m.group(2))
-    ix, iy, iw, ih = (int(inner_m.group(i)) for i in range(1, 5))
-    rel_x = ix - ox
-    rel_y = iy - oy
-    text = re.sub(
-        r'(<mxCell id="fsm_success_inner"[^>]*)parent="[^"]*"',
-        r'\1parent="fsm_success_outer"',
-        text,
-        count=1,
-    )
-    text = re.sub(
-        r'(<mxCell id="fsm_success_inner"[^>]*>\s*'
-        r'<mxGeometry) x="[^"]*" y="[^"]*" width="[^"]*" height="[^"]*"( as="geometry"/>)',
-        rf'\1 x="{rel_x}" y="{rel_y}" width="{iw}" height="{ih}"\2',
-        text,
-        count=1,
-    )
-    return text
-
-
-def resolve_edge_parent(edge: dict, parent_of: dict[str, str]) -> str:
+def resolve_edge_parent(edge: dict, parent_of: dict[str, str], composite_id: str) -> str:
     source = edge["source"]
     target = edge["target"]
     sp = parent_of.get(source, "1")
     tp = parent_of.get(target, "1")
-    composite_id = "fsm_upgrading"
     if edge.get("route") == "fail_to_error" and sp == composite_id:
         return composite_id
     if sp == tp and sp not in ("0", "1"):
@@ -216,24 +161,29 @@ def remove_error_bus(text: str) -> str:
 def build_error_bus_xml(
     layout: dict[str, dict[str, float]],
     spec: dict,
+    composite_id: str,
     parent_of: dict[str, str],
 ) -> str:
-    upgrading_id = "fsm_upgrading"
-    if upgrading_id not in layout:
+    if composite_id not in layout:
         return ""
-    upg = layout[upgrading_id]
+    comp = layout[composite_id]
     bus_x = float(spec["meta"].get("error_bus_x", 810))
-    rel_x = bus_x - upg["abs_x"]
+    rel_x = bus_x - comp["abs_x"]
+    fail_sources = [
+        e["source"] for e in spec["edges"]
+        if e.get("route") == "fail_to_error"
+        and parent_of.get(e["source"]) == composite_id
+    ]
     ys: list[float] = []
-    for sid in FAIL_SOURCE_IDS:
+    for sid in fail_sources:
         if sid not in layout:
             continue
         src = layout[sid]
-        ys.append(src["abs_y"] + src["height"] / 2.0 - upg["abs_y"])
+        ys.append(src["abs_y"] + src["height"] / 2.0 - comp["abs_y"])
     if not ys:
-        ys = [70.0, upg["height"] - 40.0]
+        return ""
     y1 = max(20.0, min(ys) - 20.0)
-    y2 = min(upg["height"] - 20.0, max(ys) + 20.0)
+    y2 = min(comp["height"] - 20.0, max(ys) + 20.0)
     rx = int(rel_x) if rel_x == int(rel_x) else rel_x
     ry1 = int(y1) if y1 == int(y1) else round(y1, 1)
     ry2 = int(y2) if y2 == int(y2) else round(y2, 1)
@@ -243,7 +193,7 @@ def build_error_bus_xml(
     return (
         f'        <mxCell id="fsm_error_bus" value="" '
         f'style="endArrow=none;dashed=1;html=1;strokeColor=#b85450;strokeWidth=1;" '
-        f'edge="1" parent="{upgrading_id}">\n'
+        f'edge="1" parent="{composite_id}">\n'
         f'          <mxGeometry relative="1" as="geometry">\n'
         f'            <Array as="points">\n'
         f'              <mxPoint x="{rx}" y="{ry1}"/>\n'
@@ -346,10 +296,35 @@ def build_style(
     return style
 
 
+def _anchor_ratio(edge: dict, spec: dict, which: str, default: float) -> float:
+    a = edge.get(which)
+    if a and "y" in a:
+        return float(a["y"])
+    route_name = edge.get("route")
+    if route_name and route_name in spec["routing"]:
+        preset_a = spec["routing"][route_name].get(which)
+        if preset_a and "y" in preset_a:
+            return float(preset_a["y"])
+    return default
+
+
+def _anchor_x_ratio(edge: dict, spec: dict, which: str, default: float) -> float:
+    a = edge.get(which)
+    if a and "x" in a:
+        return float(a["x"])
+    route_name = edge.get("route")
+    if route_name and route_name in spec["routing"]:
+        preset_a = spec["routing"][route_name].get(which)
+        if preset_a and "x" in preset_a:
+            return float(preset_a["x"])
+    return default
+
+
 def resolve_waypoints(
     edge: dict,
     spec: dict,
     layout: dict[str, dict[str, float]],
+    composite_id: str,
 ) -> list[tuple[float, float, str]]:
     """Return waypoints as (offset_x, offset_y_px, bind_cell_id).
 
@@ -368,29 +343,35 @@ def resolve_waypoints(
     meta = spec["meta"]
 
     if mode == "left_lane":
-        # Dedicated left lane for rollback-to-upstream edges (distinct from
-        # return corridor and loop ring). Edge may set lane_offset / entry ratio.
+        # Dedicated side lane for rollback-to-upstream edges (lane_offset > 0 → right side)
         if source_id not in layout or target_id not in layout:
             return []
         src = layout[source_id]
         tgt = layout[target_id]
         lane_offset = float(edge.get("lane_offset", meta.get("loop_lane_offset_x", -200)))
-        entry_ratio = 0.5
-        entry_a = edge.get("entry")
-        if entry_a and "y" in entry_a:
-            entry_ratio = float(entry_a["y"])
-        elif route_name and route_name in spec["routing"]:
-            preset_entry = spec["routing"][route_name].get("entry")
-            if preset_entry and "y" in preset_entry:
-                entry_ratio = float(preset_entry["y"])
+        exit_ratio = _anchor_ratio(edge, spec, "exit", 0.5)
+        entry_ratio = _anchor_ratio(edge, spec, "entry", 0.5)
         lane_abs_x = src["abs_x"] + lane_offset
         return [
-            (lane_offset, src["height"] / 2.0, source_id),
+            (lane_offset, exit_ratio * src["height"], source_id),
             (lane_abs_x - tgt["abs_x"], entry_ratio * tgt["height"], target_id),
         ]
 
+    if mode == "down_bus":
+        # 分支 fail：底部出 → 下行到共享水平车道 lane_y（避开同排兄弟框）→ error bus
+        if source_id not in layout:
+            return []
+        src = layout[source_id]
+        bus_x = float(meta.get("error_bus_x", 810))
+        lane_y = float(edge.get("lane_y", meta.get("branch_fail_lane_y", 0)))
+        exit_x_ratio = _anchor_x_ratio(edge, spec, "exit", 0.5)
+        return [
+            (exit_x_ratio * src["width"], lane_y - src["abs_y"], source_id),
+            (bus_x - src["abs_x"], lane_y - src["abs_y"], source_id),
+        ]
+
     if mode == "cancel_left":
-        host_id = "fsm_upgrading"
+        host_id = composite_id
         align_id = edge.get("exit_align", edge["target"])
         if host_id not in layout or align_id not in layout:
             return []
@@ -454,14 +435,7 @@ def resolve_waypoints(
         if target_id != source_id and target_id in layout:
             # Cross-state fallback: second waypoint aligns to target entry height
             tgt = layout[target_id]
-            entry_ratio = 0.25
-            entry_a = edge.get("entry")
-            if entry_a and "y" in entry_a:
-                entry_ratio = float(entry_a["y"])
-            elif route_name and route_name in spec["routing"]:
-                preset_entry = spec["routing"][route_name].get("entry")
-                if preset_entry and "y" in preset_entry:
-                    entry_ratio = float(preset_entry["y"])
+            entry_ratio = _anchor_ratio(edge, spec, "entry", 0.25)
             lane_abs_x = src["abs_x"] + lane_offset
             pts.append(
                 (lane_abs_x - tgt["abs_x"], entry_ratio * tgt["height"], target_id)
@@ -476,13 +450,14 @@ def build_geometry(
     edge: dict,
     spec: dict,
     layout: dict[str, dict[str, float]],
+    composite_id: str,
     parent_id: str,
 ) -> str:
     # draw.io IGNORES relative waypoints (as="offset" parent="…") and silently
     # auto-routes the edge. Emit plain mxPoint waypoints in the EDGE PARENT's
     # coordinate space (parent="1" → page-absolute; parent=composite → relative
     # to the composite origin). Re-run this script after moving nodes.
-    waypoints = resolve_waypoints(edge, spec, layout)
+    waypoints = resolve_waypoints(edge, spec, layout, composite_id)
     label_pos = edge.get("label_position")
     x_attr = f' x="{label_pos}"' if label_pos is not None else ""
     if not waypoints:
@@ -508,15 +483,16 @@ def build_edge_xml(
     spec: dict,
     layout: dict[str, dict[str, float]],
     parent_of: dict[str, str],
+    composite_id: str,
 ) -> str:
     eid = edge["id"]
     label = edge.get("label", "")
     value_attr = f' value="{label.replace(chr(10), "&#xa;")}"' if label else ""
     style = build_style(edge, spec, layout)
-    parent = resolve_edge_parent(edge, parent_of)
+    parent = resolve_edge_parent(edge, parent_of, composite_id)
     source = edge["source"]
     target = edge["target"]
-    geom = build_geometry(edge, spec, layout, parent)
+    geom = build_geometry(edge, spec, layout, composite_id, parent)
     return (
         f'        <mxCell id="{eid}"{value_attr} style="{style}" edge="1" '
         f'parent="{parent}" source="{source}" target="{target}">\n'
@@ -535,38 +511,48 @@ def remove_existing_edges(text: str, edge_ids: list[str]) -> str:
     return text
 
 
-def insert_edges(text: str, edges_xml: str) -> str:
-    marker = '      </root>\n    </mxGraphModel>\n  </diagram>\n\n  <diagram id="state-component"'
-    if marker not in text:
-        marker = '      </root>\n    </mxGraphModel>\n  </diagram>\n</mxfile>'
+def insert_edges(text: str, edges_xml: str, diagram_id: str) -> str:
+    # 定位目标 diagram 的结束标签（多页文件只插到本页末尾）
+    start = text.find(f'<diagram id="{diagram_id}"')
+    if start == -1:
+        raise SystemExit(f"Diagram {diagram_id} not found for edge insertion")
+    end_marker = '      </root>\n    </mxGraphModel>\n  </diagram>'
+    end = text.find(end_marker, start)
+    if end == -1:
+        raise SystemExit(f"Diagram {diagram_id} closing tags not found")
     insertion = f"\n{edges_xml}\n"
-    return text.replace(marker, insertion + marker, 1)
+    return text[:end] + insertion + text[end:]
 
 
-def apply() -> None:
-    spec = load_spec()
-    text = DRAWIO_PATH.read_text(encoding="utf-8")
-    if f'diagram id="{DIAGRAM_ID}"' not in text:
-        raise SystemExit(f"Diagram {DIAGRAM_ID} not found in drawio file")
-    text = patch_fsm_vertices(text)
-    text = fix_final_state_group(text)
-    root = parse_diagram_root(text, DIAGRAM_ID)
+def apply(yaml_path: Path) -> None:
+    spec = load_spec(yaml_path)
+    meta = spec["meta"]
+    drawio_path = ROOT / meta.get("drawio_file", "firmware-upgrade-flow.drawio")
+    diagram_id = meta["diagram"]
+    composite_id = meta.get("composite_id", "fsm_upgrading")
+    ids = id_sets(spec)
+
+    text = drawio_path.read_text(encoding="utf-8")
+    if f'diagram id="{diagram_id}"' not in text:
+        raise SystemExit(f"Diagram {diagram_id} not found in drawio file")
+    text = patch_fsm_vertices(text, ids)
+    root = parse_diagram_root(text, diagram_id)
     layout = parse_vertex_layout(root)
     parent_of = parse_parent_map(root)
     edges_xml = "\n".join(
-        build_edge_xml(e, spec, layout, parent_of) for e in spec["edges"]
+        build_edge_xml(e, spec, layout, parent_of, composite_id) for e in spec["edges"]
     )
-    bus_xml = build_error_bus_xml(layout, spec, parent_of)
+    bus_xml = build_error_bus_xml(layout, spec, composite_id, parent_of)
     text = remove_existing_edges(text, [e["id"] for e in spec["edges"]])
     text = remove_error_bus(text)
-    text = insert_edges(text, edges_xml + ("\n" + bus_xml if bus_xml else ""))
-    DRAWIO_PATH.write_text(text, encoding="utf-8")
-    ET.parse(DRAWIO_PATH)
-    print(f"Applied {len(spec['edges'])} edges from {YAML_PATH.name}")
+    text = insert_edges(text, edges_xml + ("\n" + bus_xml if bus_xml else ""), diagram_id)
+    drawio_path.write_text(text, encoding="utf-8")
+    ET.parse(drawio_path)
+    print(f"Applied {len(spec['edges'])} edges from {yaml_path.name} → {drawio_path.name}#{diagram_id}")
     validate_script = ROOT / "validate_sticky_edges.py"
     if validate_script.exists():
         result = subprocess.run(
-            [sys.executable, str(validate_script)],
+            [sys.executable, str(validate_script), str(drawio_path), diagram_id],
             capture_output=True,
             text=True,
             check=False,
@@ -578,4 +564,4 @@ def apply() -> None:
 
 
 if __name__ == "__main__":
-    apply()
+    apply(Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "fsm_edges.yaml")

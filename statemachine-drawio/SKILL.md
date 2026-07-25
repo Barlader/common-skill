@@ -20,9 +20,11 @@ Maintain **sticky, orthogonal** UML state diagrams. Document transitions → edi
 ```
 1. Document transitions (markdown table)
 2. Edit fsm_edges.yaml
-3. python optimize_fsm_layout.py    # when nodes moved or new project
-4. python apply_fsm_edges.py
-5. Reopen draw.io → verify
+3. npm install                          # first time only
+4. python layout_fsm_elk.py               # ELK/Dagre auto layout (recommended)
+   # or: python optimize_fsm_layout.py    # manual equal-spacing fallback
+5. python apply_fsm_edges.py
+6. Reopen draw.io → verify
 ```
 
 | Allowed | Forbidden |
@@ -49,6 +51,8 @@ from the script instead, and re-run `apply_fsm_edges.py` after moving nodes. See
 6. **Run** `optimize_fsm_layout.py` then `apply_fsm_edges.py`
 
 YAML `meta` keys: `diagram`, `drawio_file`, `stroke_width`, `font_size`, `error_bus_x`, `loop_lane_offset_x`, `return_bus_x`, `top_bus_y`, `jump_style`.
+
+YAML `layout` keys: `engine` (elk|dagre), `node_spacing`, `layer_spacing`, `composite_padding`.
 
 ## Connection optimizer (十二规则 · FSM 版)
 
@@ -88,7 +92,7 @@ Use `route:` (not `routing:`) on each edge in YAML. Waypoints are written as **a
 
 1. Read project `fsm_edges.yaml` + docs if present.
 2. Update transition doc **first**, then YAML.
-3. Run `optimize_fsm_layout.py` if layout changed; always run `apply_fsm_edges.py`.
+3. Run `layout_fsm_elk.py` (or `optimize_fsm_layout.py`) if layout changed; always run `apply_fsm_edges.py`.
 4. Fix `validate_sticky_edges.py` errors before finishing.
 5. Extend routing presets in YAML — do not patch edge XML ad hoc.
 
@@ -100,4 +104,4 @@ Use `route:` (not `routing:`) on each edge in YAML. Waypoints are written as **a
 | [reference.md](reference.md) | Components, styles, parent matrix |
 | [yaml-template.md](yaml-template.md) | Full YAML schema + examples |
 | [templates/](templates/) | draw.io shape library |
-| [scripts/](scripts/) | apply / layout / validate scripts |
+| [scripts/](scripts/) | apply / layout / validate / **ELK** scripts |

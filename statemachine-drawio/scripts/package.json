@@ -1,0 +1,9 @@
+{
+  "name": "update-drawio-layout",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "dagre": "^0.8.5",
+    "elkjs": "^0.9.3"
+  }
+}
