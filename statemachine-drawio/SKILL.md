@@ -21,9 +21,9 @@ Maintain **sticky, orthogonal** UML state diagrams. Document transitions → edi
 1. Document transitions (markdown table)
 2. Edit fsm_edges.yaml
 3. npm install                          # first time only
-4. python layout_fsm_elk.py               # ELK/Dagre auto layout (recommended)
-   # or: python optimize_fsm_layout.py    # manual equal-spacing fallback
-5. python apply_fsm_edges.py
+4. python layout_fsm_elk.py [fsm_edges.yaml]  # ELK/Dagre auto layout (recommended)
+   # or: python optimize_fsm_layout.py         # manual equal-spacing fallback
+5. python apply_fsm_edges.py [fsm_edges.yaml]
 6. Reopen draw.io → verify
 ```
 
@@ -52,7 +52,21 @@ from the script instead, and re-run `apply_fsm_edges.py` after moving nodes. See
 
 YAML `meta` keys: `diagram`, `drawio_file`, `stroke_width`, `font_size`, `error_bus_x`, `loop_lane_offset_x`, `return_bus_x`, `top_bus_y`, `jump_style`.
 
-YAML `layout` keys: `engine` (elk|dagre), `node_spacing`, `layer_spacing`, `composite_padding`.
+YAML `layout` keys: `engine` (elk|dagre), `node_spacing`, `layer_spacing`, `composite_padding`,
+`positions` (顶层节点显式坐标), `inner_flow` (复合态主链顺序), `margin_x` / `first_y` / `column_gap` (自动列回退)。
+
+边 id 约定：使用 `fsm_e_` 前缀（`validate_sticky_edges.py` 回退匹配规则）；
+更稳妥的做法是把 YAML 作为第 3 参数传给校验器——`apply_fsm_edges.py` 已自动这样做。
+
+## Composite layout（单/多复合态）
+
+YAML 含 ≥1 个 `kind: composite` 即进入 composite 模式（多复合态 / L0 同级也支持）：
+
+- 每个复合态**内部主链**分别用 ELK/Dagre 布局：`vertical_main` 边构成链；
+  若主链含反馈边或非单一路径，用 `layout.inner_flow.<composite_id>: [n1, n2, …]` 固定链序
+- 顶层节点（复合态外框 + 外部状态）位置优先级：
+  **`layout.positions` > 现有 drawio 坐标 > 自动列**（复合态按 YAML 顺序左→右、顶对齐 `first_y`）
+- `meta.error_bus_x: auto`（或缺省）时按 `composite_id` 外框右缘 + 50 自动回填；fail bus 仍只挂 `composite_id` 一个复合态
 
 ## Connection optimizer (十二规则 · FSM 版)
 
@@ -92,8 +106,8 @@ Use `route:` (not `routing:`) on each edge in YAML. Waypoints are written as **a
 
 1. Read project `fsm_edges.yaml` + docs if present.
 2. Update transition doc **first**, then YAML.
-3. Run `layout_fsm_elk.py` (or `optimize_fsm_layout.py`) if layout changed; always run `apply_fsm_edges.py`.
-4. Fix `validate_sticky_edges.py` errors before finishing.
+3. Run `layout_fsm_elk.py <yaml>` (or `optimize_fsm_layout.py`) if layout changed; always run `apply_fsm_edges.py <yaml>`.
+4. Fix `validate_sticky_edges.py` errors before finishing (edge ids come from the YAML passed by apply).
 5. Extend routing presets in YAML — do not patch edge XML ad hoc.
 
 ## Resources

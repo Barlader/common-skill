@@ -1,8 +1,17 @@
 """Auto-layout FSM nodes with ELK.js or Dagre, then regenerate edges.
 
 两种模式：
-  - composite 模式：YAML 含 composite 节点 → 只布局复合态内部 vertical_main 主链
-  - flat 模式：无 composite → 全图布局（语义约束：加权分层定 Y，引擎 X 定区域序）
+  - composite 模式（YAML 含 ≥1 个 composite，支持多复合态 / L0 同级复合态）：
+      1) 每个复合态内部主链分别用 ELK/Dagre 布局
+         （vertical_main 边；若主链不是单一 vertical_main 路径，
+         用 layout.inner_flow 显式给定链序）；
+      2) 顶层节点（复合态外框 + 外部状态/initial）位置优先级：
+         layout.positions（YAML 显式坐标） > 现有 drawio 坐标 > 自动列（左→右）
+  - flat 模式（无 composite）：全图布局（语义约束：加权分层定 Y，引擎 X 定区域序）
+
+用法：
+    python layout_fsm_elk.py                     # 默认 fsm_edges.yaml
+    python layout_fsm_elk.py system_app_fsm_edges.yaml
 """
 from __future__ import annotations
 
@@ -10,6 +19,7 @@ import json
 import re
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 try:
@@ -18,7 +28,6 @@ except ImportError:
     yaml = None
 
 ROOT = Path(__file__).resolve().parent
-YAML_PATH = ROOT / "fsm_edges.yaml"
 LAYOUT_SCRIPT = ROOT / "layout_elk.mjs"
 
 KIND_SIZE: dict[str, tuple[int, int]] = {
@@ -29,13 +38,15 @@ KIND_SIZE: dict[str, tuple[int, int]] = {
     "composite": (340, 400),
 }
 
-COMPOSITE_ID = "fsm_upgrading"
-UPG_X = 420
-UPG_Y = 55
-IDLE_X = 30
 GAP = 200
 INNER_X = 50
 BUS_INSET = 50
+MIN_COMPOSITE_W = 340
+
+# composite 模式顶层默认值
+MARGIN_X = 40
+FIRST_Y = 110
+COLUMN_GAP = 140
 
 # flat 模式常量
 FORWARD_ROUTES = {"vertical_main", "horizontal_enter"}
@@ -44,12 +55,13 @@ FLAT_STATE_W = 240
 FLAT_STATE_H = 118
 FLAT_ZONE_GAP = 150
 FLAT_LEFT_MARGIN = 30
+FLAT_BOOT_X = 420
 
 
-def load_spec() -> dict:
+def load_spec(yaml_path: Path) -> dict:
     if yaml is None:
         raise SystemExit("PyYAML required: pip install pyyaml")
-    with YAML_PATH.open(encoding="utf-8") as f:
+    with yaml_path.open(encoding="utf-8") as f:
         return yaml.safe_load(f)
 
 
@@ -61,6 +73,10 @@ def node_size(spec: dict, node: dict) -> tuple[int, int]:
         h = layout.get("state_height", KIND_SIZE["state"][1])
         return int(w), int(h)
     return KIND_SIZE.get(kind, (240, 118))
+
+
+def has_composite(spec: dict) -> bool:
+    return any(n.get("kind") == "composite" for n in spec.get("nodes", []))
 
 
 # ---------------------------------------------------------------------------
@@ -166,7 +182,7 @@ def refine_flat_positions(
     spine_ids = [i for i in top_ids if i != boot_target
                  and next(n for n in spec["nodes"] if n["id"] == i)["kind"] != "initial"]
     spine_xs = sorted(engine_pos[i]["x"] for i in spine_ids if i in engine_pos)
-    spine_x = spine_xs[len(spine_xs) // 2] if spine_xs else float(UPG_X)
+    spine_x = spine_xs[len(spine_xs) // 2] if spine_xs else float(FLAT_BOOT_X)
 
     zone_keys: dict[str, float] = {i: spine_x for i in spine_ids}
     if boot_target and boot_target in engine_pos:
@@ -241,13 +257,13 @@ def apply_flat_layout(spec: dict, drawio_path: Path, diagram_id: str,
           f"page={page_w}x{page_h}")
 
 
-def has_composite(spec: dict) -> bool:
-    return any(n.get("kind") == "composite" for n in spec.get("nodes", []))
-
-
 # ---------------------------------------------------------------------------
-# composite 模式：只布局复合态内部 vertical_main 主链
+# composite 模式：每个复合态内部主链分别布局（支持多复合态）
 # ---------------------------------------------------------------------------
+
+def composite_ids(spec: dict) -> list[str]:
+    return [n["id"] for n in spec.get("nodes", []) if n.get("kind") == "composite"]
+
 
 def is_main_chain_edge(edge: dict) -> bool:
     if edge.get("source") == edge.get("target"):
@@ -255,7 +271,13 @@ def is_main_chain_edge(edge: dict) -> bool:
     return edge.get("route", "") == "vertical_main"
 
 
-def build_composite_graph(spec: dict) -> dict:
+def build_composite_graph(spec: dict, comp_id: str) -> dict:
+    """单个复合态的内部布局图。
+
+    主链边来源（二选一）：
+      - layout.inner_flow[comp_id] 显式链序 → 生成虚拟链边（反馈边不干扰分层）
+      - 否则取内部 vertical_main 边
+    """
     layout = spec.get("layout", {})
     node_spacing = int(layout.get("node_spacing", GAP))
     layer_spacing = int(layout.get("layer_spacing", GAP))
@@ -267,22 +289,37 @@ def build_composite_graph(spec: dict) -> dict:
 
     children = []
     for node in spec.get("nodes", []):
-        if node.get("parent") != COMPOSITE_ID:
+        if node.get("parent") != comp_id:
             continue
         w, h = node_size(spec, node)
         children.append({"id": node["id"], "width": w, "height": h})
-
-    edges = []
     node_ids = {c["id"] for c in children}
-    for edge in spec.get("edges", []):
-        if not is_main_chain_edge(edge):
-            continue
-        src, tgt = edge["source"], edge["target"]
-        if src in node_ids and tgt in node_ids:
-            edges.append({"id": edge["id"], "sources": [src], "targets": [tgt]})
+
+    flow = layout.get("inner_flow", {}).get(comp_id)
+    edges = []
+    if flow:
+        for i in range(len(flow) - 1):
+            edges.append({"id": f"flow_{comp_id}_{i}",
+                          "sources": [flow[i]], "targets": [flow[i + 1]]})
+        covered = set(flow)
+    else:
+        covered = set()
+        for edge in spec.get("edges", []):
+            if not is_main_chain_edge(edge):
+                continue
+            src, tgt = edge["source"], edge["target"]
+            if src in node_ids and tgt in node_ids:
+                edges.append({"id": edge["id"], "sources": [src], "targets": [tgt]})
+                covered.add(src)
+                covered.add(tgt)
+
+    uncovered = node_ids - covered
+    if uncovered:
+        print(f"WARN: {comp_id} 内部节点不在主链上，ELK 将自由摆放: "
+              f"{sorted(uncovered)}；可用 layout.inner_flow.{comp_id} 固定链序")
 
     return {
-        "id": COMPOSITE_ID,
+        "id": comp_id,
         "layoutOptions": {
             "elk.algorithm": "layered",
             "elk.direction": "DOWN",
@@ -324,13 +361,15 @@ def run_layout_engine(spec: dict, graph: dict) -> dict[str, dict]:
     return result["nodes"]
 
 
-def normalize_composite_positions(
+def normalize_inner_positions(
     positions: dict[str, dict],
     spec: dict,
+    comp_id: str,
 ) -> tuple[dict[str, dict], int, int]:
-    inner = {k: v for k, v in positions.items() if k != COMPOSITE_ID}
+    """ELK 输出归一化到 padding 原点，返回 (内部节点相对坐标, 复合态宽, 高)。"""
+    inner = {k: v for k, v in positions.items() if k != comp_id}
     if not inner:
-        return positions, 340, 400
+        return positions, MIN_COMPOSITE_W, 400
     min_x = min(v["x"] for v in inner.values())
     min_y = min(v["y"] for v in inner.values())
     max_x = max(v["x"] + v["width"] for v in inner.values())
@@ -345,67 +384,127 @@ def normalize_composite_positions(
     for node in inner.values():
         node["x"] = int(round(node["x"] + shift_x))
         node["y"] = int(round(node["y"] + shift_y))
-    comp_w = max(340, int(max_x - min_x + pad_left + pad_right))
+    comp_w = max(MIN_COMPOSITE_W, int(max_x - min_x + pad_left + pad_right))
     comp_h = int(max_y - min_y + pad_top + pad_bottom)
     return inner, comp_w, comp_h
 
 
-def compute_exterior_positions(
-    inner: dict[str, dict],
-    comp_w: int,
-    comp_h: int,
+def center_inner_initials(spec: dict, inner: dict[str, dict]) -> None:
+    """复合态内部 initial 水平居中到其首条边的目标节点正上方。"""
+    kinds = {n["id"]: n.get("kind") for n in spec.get("nodes", [])}
+    for edge in spec.get("edges", []):
+        src, tgt = edge.get("source"), edge.get("target")
+        if kinds.get(src) != "initial" or src not in inner or tgt not in inner:
+            continue
+        inner[src]["x"] = int(inner[tgt]["x"]
+                              + (inner[tgt]["width"] - inner[src]["width"]) / 2)
+
+
+def parse_existing_positions(drawio_path: Path, diagram_id: str) -> dict[str, tuple[float, float]]:
+    """读取 drawio 中顶层节点（parent="1"）的现有绝对坐标，作为布局回退。"""
+    if not drawio_path.exists():
+        return {}
+    root = ET.fromstring(drawio_path.read_text(encoding="utf-8"))
+    for diagram in root.iter("diagram"):
+        if diagram.get("id") != diagram_id:
+            continue
+        out: dict[str, tuple[float, float]] = {}
+        for cell in diagram.iter("mxCell"):
+            if cell.get("vertex") == "1" and cell.get("parent") == "1":
+                geom = cell.find("mxGeometry")
+                if geom is not None:
+                    out[cell.get("id", "")] = (float(geom.get("x", 0)),
+                                               float(geom.get("y", 0)))
+        return out
+    return {}
+
+
+def compute_toplevel_positions(
+    spec: dict,
+    comp_sizes: dict[str, tuple[int, int]],
+    existing: dict[str, tuple[float, float]],
 ) -> dict[str, dict[str, int]]:
-    main_abs_x = UPG_X + INNER_X
-    connect = inner.get("fsm_connect", {"y": 70, "height": 118})
-    choice = inner.get("fsm_choice_verify", {"y": comp_h - 116, "height": 36})
-    idle_y = UPG_Y + connect["y"] + connect["height"] // 2 - 59
-    success_x = main_abs_x + (240 - 46) // 2
-    success_y = UPG_Y + choice["y"] + choice["height"] + GAP
-    verify = inner.get("fsm_verify", connect)
-    error_y = UPG_Y + verify["y"] + verify["height"] + GAP
-    error_x = UPG_X + comp_w + GAP
-    positions: dict[str, dict[str, int]] = {
-        "fsm_upgrading": {"x": UPG_X, "y": UPG_Y, "width": comp_w, "height": comp_h},
-        "fsm_idle": {"x": IDLE_X, "y": idle_y, "width": 240, "height": 118},
-        "fsm_root_init": {"x": IDLE_X + 110, "y": idle_y - 32, "width": 20, "height": 20},
-        "fsm_error": {"x": error_x, "y": error_y, "width": 240, "height": 118},
-        "fsm_success_outer": {"x": success_x, "y": success_y, "width": 46, "height": 46},
-        "fsm_success_inner": {"x": 12, "y": 12, "width": 22, "height": 22},
-    }
-    state_ids = [
-        "fsm_connect", "fsm_load", "fsm_send_ui_touch", "fsm_wait_flash",
-        "fsm_send_wifi", "fsm_wait_wifi", "fsm_wait_touch", "fsm_wait_ui", "fsm_verify",
-    ]
-    pairs = [(1, 2, "fsm_lbl_xfer"), (4, 5, "fsm_lbl_wait")]
-    for i, j, lid in pairs:
-        if i < len(state_ids) and j < len(state_ids):
-            a = inner.get(state_ids[i])
-            b = inner.get(state_ids[j])
-            if a and b:
-                positions[lid] = {
-                    "x": INNER_X,
-                    "y": (a["y"] + a["height"] + b["y"]) // 2 - 10,
-                    "width": 240,
-                    "height": 20,
-                }
-    return positions
+    """顶层节点位置。优先级：layout.positions > 现有 drawio 坐标 > 自动列。
+
+    自动列：复合态按 YAML 顺序左→右排列（顶对齐 first_y）；
+    其余未定位节点中，initial 置于其首条边目标正上方，
+    外部状态在末列右侧纵向堆叠。
+    """
+    layout = spec.get("layout", {})
+    pos_cfg = layout.get("positions", {}) or {}
+    margin_x = int(layout.get("margin_x", MARGIN_X))
+    first_y = int(layout.get("first_y", FIRST_Y))
+    column_gap = int(layout.get("column_gap", COLUMN_GAP))
+    node_spacing = int(layout.get("node_spacing", GAP))
+
+    out: dict[str, dict[str, int]] = {}
+    deferred: list[tuple[dict, int, int]] = []
+    next_x = margin_x
+    for node in spec.get("nodes", []):
+        if node.get("parent"):
+            continue
+        nid = node["id"]
+        w, h = comp_sizes.get(nid, node_size(spec, node))
+        if nid in pos_cfg:
+            x, y = int(pos_cfg[nid]["x"]), int(pos_cfg[nid]["y"])
+        elif nid in existing:
+            x, y = int(existing[nid][0]), int(existing[nid][1])
+        elif node.get("kind") == "composite":
+            x, y = next_x, first_y
+        else:
+            deferred.append((node, w, h))
+            continue
+        out[nid] = {"x": x, "y": y, "width": w, "height": h}
+        next_x = max(next_x, x + w + column_gap)
+
+    side_x, side_y = next_x, first_y
+    for node, w, h in deferred:
+        nid = node["id"]
+        placed = False
+        if node.get("kind") == "initial":
+            for edge in spec.get("edges", []):
+                if edge.get("source") == nid and edge.get("target") in out:
+                    t = out[edge["target"]]
+                    out[nid] = {"x": t["x"] + (t["width"] - w) // 2,
+                                "y": t["y"] - h - 12, "width": w, "height": h}
+                    placed = True
+                    break
+        if not placed:
+            out[nid] = {"x": side_x, "y": side_y, "width": w, "height": h}
+            side_y += h + node_spacing
+        print(f"WARN: {nid} 无 layout.positions 且无现有坐标，已自动放置 "
+              f"({out[nid]['x']},{out[nid]['y']})")
+    return out
+
+
+def maybe_update_error_bus(
+    spec: dict,
+    yaml_path: Path,
+    top: dict[str, dict[str, int]],
+) -> None:
+    """meta.error_bus_x 缺失或 auto 时，按 composite_id 外框右缘 + BUS_INSET 回填。"""
+    meta = spec["meta"]
+    comp_id = meta.get("composite_id")
+    bus = meta.get("error_bus_x")
+    if not comp_id or comp_id not in top:
+        return
+    if bus is not None and str(bus) != "auto":
+        return
+    bus_x = top[comp_id]["x"] + top[comp_id]["width"] + BUS_INSET
+    text = yaml_path.read_text(encoding="utf-8")
+    if re.search(r"error_bus_x:", text):
+        text = re.sub(r"(error_bus_x:\s*)\S+", rf"\g<1>{bus_x}", text, count=1)
+    else:
+        text = re.sub(r"(meta:\n)", rf"\g<1>  error_bus_x: {bus_x}\n", text, count=1)
+    yaml_path.write_text(text, encoding="utf-8")
+    meta["error_bus_x"] = bus_x
+    print(f"error_bus_x auto → {bus_x} (written back to {yaml_path.name})")
 
 
 def patch_geometry(text: str, cell_id: str, geom: dict[str, int]) -> str:
-    if cell_id == "fsm_success_inner":
-        pattern = (
-            rf'(<mxCell id="fsm_success_inner"[^>]*>\s*<mxGeometry x=")\d+(" y=")\d+'
-            rf'(" width=")\d+(" height=")\d+(" as="geometry"/>)'
-        )
-        return re.sub(
-            pattern,
-            rf'\g<1>{geom["x"]}\g<2>{geom["y"]}\g<3>{geom["width"]}\g<4>{geom["height"]}\g<5>',
-            text,
-            count=1,
-        )
     pattern = (
-        rf'(<mxCell id="{re.escape(cell_id)}"[^>]*>\s*<mxGeometry x=")\d+(" y=")\d+'
-        rf'(" width=")\d+(" height=")\d+(" as="geometry"/>)'
+        rf'(<mxCell id="{re.escape(cell_id)}"[^>]*>\s*<mxGeometry x=")-?[\d.]+(" y=")-?[\d.]+'
+        rf'(" width=")[\d.]+(" height=")[\d.]+(" as="geometry"/>)'
     )
     repl = (
         rf'\g<1>{geom["x"]}\g<2>{geom["y"]}\g<3>{geom.get("width", 240)}'
@@ -414,84 +513,73 @@ def patch_geometry(text: str, cell_id: str, geom: dict[str, int]) -> str:
     return re.sub(pattern, repl, text, count=1)
 
 
-def update_meta_error_bus(comp_w: int) -> None:
-    bus_x = UPG_X + comp_w + BUS_INSET
-    text = YAML_PATH.read_text(encoding="utf-8")
-    text = re.sub(
-        r"(error_bus_x:\s*)\d+",
-        rf"\g<1>{bus_x}",
-        text,
-        count=1,
-    )
-    YAML_PATH.write_text(text, encoding="utf-8")
-
-
-def apply_positions_to_drawio(
-    inner: dict[str, dict],
-    exterior: dict[str, dict],
+def apply_composite_layout(
+    spec: dict,
+    yaml_path: Path,
+    drawio_path: Path,
+    diagram_id: str,
     engine: str,
 ) -> None:
-    text = DRAWIO_PATH.read_text(encoding="utf-8")
-    for cell_id, geom in inner.items():
+    all_pos: dict[str, dict[str, int]] = {}
+    comp_sizes: dict[str, tuple[int, int]] = {}
+    for comp_id in composite_ids(spec):
+        graph = build_composite_graph(spec, comp_id)
+        raw = run_layout_engine(spec, graph)
+        inner, comp_w, comp_h = normalize_inner_positions(raw, spec, comp_id)
+        center_inner_initials(spec, inner)
+        all_pos.update(inner)
+        comp_sizes[comp_id] = (comp_w, comp_h)
+        print(f"  composite {comp_id}: {comp_w}x{comp_h}, inner nodes={len(inner)}")
+
+    existing = parse_existing_positions(drawio_path, diagram_id)
+    top = compute_toplevel_positions(spec, comp_sizes, existing)
+    all_pos.update(top)
+    maybe_update_error_bus(spec, yaml_path, top)
+
+    text = drawio_path.read_text(encoding="utf-8")
+    for cell_id, geom in all_pos.items():
         text = patch_geometry(text, cell_id, geom)
-    for cell_id, geom in exterior.items():
-        text = patch_geometry(text, cell_id, geom)
-    page_h = max(
-        exterior.get("fsm_success_outer", {}).get("y", 0) + 200,
-        exterior.get("fsm_error", {}).get("y", 0) + 200,
-        3200,
-    )
+    page_h = max((g["y"] + g["height"] for g in top.values()), default=800) + 240
+    page_w = max((g["x"] + g["width"] for g in top.values()), default=900) + 240
     text = re.sub(
-        r'(<diagram id="pc-tools-fsm"[\s\S]*?pageWidth=")\d+(" pageHeight=")\d+(")',
-        rf'\g<1>1200\g<2>{page_h}\g<3>',
+        rf'(<diagram id="{re.escape(diagram_id)}"[\s\S]*?pageWidth=")\d+(" pageHeight=")\d+(")',
+        rf'\g<1>{page_w}\g<2>{page_h}\g<3>',
         text,
         count=1,
     )
-    label = "Dagre" if engine == "dagre" else "ELK.js"
-    note = (
-        f"&lt;b&gt;自动布局 ({label})&lt;/b&gt;&#xa;"
-        "• 主链 layered DOWN · fail bus / progress 左环&#xa;"
-        "• layout_fsm_elk.py → apply_fsm_edges.py"
-    )
-    text = re.sub(
-        r'(<mxCell id="fsm_note" value=")[^"]+(")',
-        rf'\1{note}\2',
-        text,
-        count=1,
-    )
-    note_y = exterior.get("fsm_success_outer", {}).get("y", 3000) + 80
-    text = re.sub(
-        r'(<mxCell id="fsm_note"[^>]*>\s*<mxGeometry x="30" y=")\d+(" width="200" height=")\d+(" as="geometry"/>)',
-        rf'\g<1>{note_y}\g<2>120\g<3>',
-        text,
-        count=1,
-    )
-    DRAWIO_PATH.write_text(text, encoding="utf-8")
+    if '<mxCell id="fsm_note"' in text:
+        label = "Dagre" if engine == "dagre" else "ELK.js"
+        note = (
+            f"&lt;b&gt;自动布局 ({label})&lt;/b&gt;&#xa;"
+            "• 各复合态内部主链 layered DOWN · fail bus / 走廊由 YAML 绘制&#xa;"
+            f"• layout_fsm_elk.py {yaml_path.name} → apply_fsm_edges.py"
+        )
+        text = re.sub(
+            r'(<mxCell id="fsm_note" value=")[^"]+(")',
+            rf'\1{note}\2',
+            text,
+            count=1,
+        )
+    drawio_path.write_text(text, encoding="utf-8")
+    print(f"Auto layout ({engine}, composite): composites={len(comp_sizes)}, "
+          f"nodes={len(all_pos)}, page={page_w}x{page_h}")
 
 
 def main() -> None:
-    spec = load_spec()
+    yaml_path = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "fsm_edges.yaml"
+    spec = load_spec(yaml_path)
     drawio_path = ROOT / spec["meta"].get("drawio_file", "firmware-upgrade-flow.drawio")
     diagram_id = spec["meta"].get("diagram", "pc-tools-fsm")
     engine = spec.get("layout", {}).get("engine", "elk")
 
-    if not has_composite(spec):
-        apply_flat_layout(spec, drawio_path, diagram_id, engine)
+    if has_composite(spec):
+        apply_composite_layout(spec, yaml_path, drawio_path, diagram_id, engine)
     else:
-        global DRAWIO_PATH
-        DRAWIO_PATH = drawio_path
-        graph = build_composite_graph(spec)
-        raw = run_layout_engine(spec, graph)
-        inner, comp_w, comp_h = normalize_composite_positions(raw, spec)
-        exterior = compute_exterior_positions(inner, comp_w, comp_h)
-        apply_positions_to_drawio(inner, exterior, engine)
-        update_meta_error_bus(comp_w)
-        print(f"Auto layout ({engine}, composite): "
-              f"composite={comp_w}x{comp_h}, inner nodes={len(inner)}")
+        apply_flat_layout(spec, drawio_path, diagram_id, engine)
 
     apply_script = ROOT / "apply_fsm_edges.py"
     if apply_script.exists():
-        subprocess.run([sys.executable, str(apply_script)], check=True)
+        subprocess.run([sys.executable, str(apply_script), str(yaml_path)], check=True)
 
 
 if __name__ == "__main__":

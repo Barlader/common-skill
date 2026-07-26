@@ -357,6 +357,23 @@ def resolve_waypoints(
             (lane_abs_x - tgt["abs_x"], entry_ratio * tgt["height"], target_id),
         ]
 
+    if mode == "h_lane":
+        # 水平走廊：出口(顶/底) → lane_y 走廊 → 目标入口正上/下方 → 自动进锚
+        # 用于被复合态/主链挡住时的绕行（lane_pad 微调落点 x 避免贴框）
+        if source_id not in layout or target_id not in layout:
+            return []
+        src = layout[source_id]
+        tgt = layout[target_id]
+        lane_y = float(edge.get("lane_y", meta.get("top_bus_y", 30)))
+        exit_rx = _anchor_x_ratio(edge, spec, "exit", 0.5)
+        entry_rx = _anchor_x_ratio(edge, spec, "entry", 0.5)
+        pad = float(edge.get("lane_pad", 0))
+        tgt_entry_x = tgt["abs_x"] + entry_rx * tgt["width"]
+        return [
+            (exit_rx * src["width"], lane_y - src["abs_y"], source_id),
+            (tgt_entry_x + pad - src["abs_x"], lane_y - src["abs_y"], source_id),
+        ]
+
     if mode == "down_bus":
         # 分支 fail：底部出 → 下行到共享水平车道 lane_y（避开同排兄弟框）→ error bus
         if source_id not in layout:
@@ -478,6 +495,11 @@ def build_geometry(
     return "\n".join(lines)
 
 
+def xml_escape(s: str) -> str:
+    return (s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+             .replace('"', "&quot;"))
+
+
 def build_edge_xml(
     edge: dict,
     spec: dict,
@@ -487,7 +509,7 @@ def build_edge_xml(
 ) -> str:
     eid = edge["id"]
     label = edge.get("label", "")
-    value_attr = f' value="{label.replace(chr(10), "&#xa;")}"' if label else ""
+    value_attr = f' value="{xml_escape(label).replace(chr(10), "&#xa;")}"' if label else ""
     style = build_style(edge, spec, layout)
     parent = resolve_edge_parent(edge, parent_of, composite_id)
     source = edge["source"]
@@ -552,7 +574,8 @@ def apply(yaml_path: Path) -> None:
     validate_script = ROOT / "validate_sticky_edges.py"
     if validate_script.exists():
         result = subprocess.run(
-            [sys.executable, str(validate_script), str(drawio_path), diagram_id],
+            [sys.executable, str(validate_script), str(drawio_path), diagram_id,
+             str(yaml_path)],
             capture_output=True,
             text=True,
             check=False,

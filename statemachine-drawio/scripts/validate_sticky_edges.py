@@ -1,8 +1,11 @@
 """Validate FSM diagram edges are sticky and lanes don't cross state boxes.
 
 用法：
-    python validate_sticky_edges.py [drawio_file] [diagram_id]
+    python validate_sticky_edges.py [drawio_file] [diagram_id] [fsm_edges.yaml]
     默认：firmware-upgrade-flow.drawio / pc-tools-fsm
+
+校验的边集合：传入 YAML 时取 YAML `edges` 的 id；否则回退为 id 匹配
+fsm_e 前缀的边。（fsm_error_bus 为装饰线，无锚点/端点，不参与校验。）
 """
 from __future__ import annotations
 
@@ -10,6 +13,11 @@ import re
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+try:
+    import yaml
+except ImportError:
+    yaml = None
 
 ROOT = Path(__file__).resolve().parent
 
@@ -71,10 +79,27 @@ def segment_hits_rect(p1: tuple[float, float], p2: tuple[float, float],
     return False
 
 
-def validate(drawio: Path, diagram_id: str) -> int:
+def load_checked_edge_ids(yaml_path: Path) -> set[str] | None:
+    """从 YAML 读取受检边 id 集合（含 fail bus 装饰线）。"""
+    if yaml is None:
+        print("WARN: PyYAML missing, fall back to fsm_e prefix matching")
+        return None
+    with yaml_path.open(encoding="utf-8") as f:
+        spec = yaml.safe_load(f)
+    ids = {e["id"] for e in spec.get("edges", [])}
+    return ids
+
+
+def validate(drawio: Path, diagram_id: str, yaml_path: Path | None = None) -> int:
     text = drawio.read_text(encoding="utf-8")
     root = parse_diagram_root(text, diagram_id)
     errors: list[str] = []
+    edge_ids = load_checked_edge_ids(yaml_path) if yaml_path else None
+
+    def is_fsm_edge(cid: str) -> bool:
+        if edge_ids is not None:
+            return cid in edge_ids
+        return bool(re.match(r"^fsm_e(_|\d)", cid))
 
     # Vertex layout in absolute coords (accumulate parent offsets)
     layout: dict[str, dict[str, float]] = {}
@@ -154,7 +179,7 @@ def validate(drawio: Path, diagram_id: str) -> int:
                 if "outlineConnect=1" not in style:
                     errors.append(f"Node {cid} missing outlineConnect=1")
 
-        if cell.get("edge") == "1" and re.match(r"^fsm_e(_|\d)", cid):
+        if cell.get("edge") == "1" and is_fsm_edge(cid):
             for token in REQUIRED_EDGE_TOKENS:
                 if token not in style:
                     errors.append(f"Edge {cid} missing {token}")
@@ -219,7 +244,8 @@ def validate(drawio: Path, diagram_id: str) -> int:
             print(f"  - {err}")
         return 1
 
-    edge_count = sum(1 for c in root.iter("mxCell") if c.get("edge") == "1" and c.get("id", "").startswith("fsm_e"))
+    edge_count = sum(1 for c in root.iter("mxCell")
+                     if c.get("edge") == "1" and is_fsm_edge(c.get("id", "")))
     print(f"Sticky validation OK ({edge_count} FSM edges)")
     return 0
 
@@ -227,4 +253,5 @@ def validate(drawio: Path, diagram_id: str) -> int:
 if __name__ == "__main__":
     drawio = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "firmware-upgrade-flow.drawio"
     diagram = sys.argv[2] if len(sys.argv) > 2 else "pc-tools-fsm"
-    sys.exit(validate(drawio, diagram))
+    yaml_arg = Path(sys.argv[3]) if len(sys.argv) > 3 else None
+    sys.exit(validate(drawio, diagram, yaml_arg))
